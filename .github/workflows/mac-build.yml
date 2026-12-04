@@ -1,0 +1,241 @@
+# Mac build: an upstream VASSAL release plus Mark's macOS patch set.
+#
+# Each upstream release gets a branch mac-build/<release> on this fork:
+# the upstream tag with the Mac patches on top. This workflow
+#
+#  - when given a release with no branch yet (or on its weekly check,
+#    when a new upstream release appears), makes that branch by
+#    cherry-picking the patches from the newest mac-build/* branch, and
+#    stops with a list of the patches that need rebasing if any conflict;
+#  - builds the universal macOS DMG from the branch, on Linux as upstream
+#    does (ad-hoc signed with rcodesign; no Apple developer account);
+#  - publishes it as release <release>-mac.<n>, a draft unless asked
+#    otherwise. VASSAL inside reports the plain upstream version.
+#
+# The mac-build/* branches are never meant for merge upstream.
+
+name: Mac build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Upstream VASSAL release (e.g. 3.8.4); blank = latest'
+        required: false
+        default: ''
+      draft:
+        description: 'Publish as a draft release'
+        type: boolean
+        default: true
+      rebuild:
+        description: 'Build again even if this release already has a Mac build'
+        type: boolean
+        default: true
+  schedule:
+    # Mondays 06:17 UTC: look for a new upstream release
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: mac-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/vassalengine/vassal
+
+jobs:
+  prepare:
+    name: Prepare patch branch
+    runs-on: ubuntu-26.04
+    outputs:
+      release: ${{ steps.target.outputs.release }}
+      branch: ${{ steps.target.outputs.branch }}
+      build: ${{ steps.decide.outputs.build }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Pick the upstream release
+        id: target
+        run: |
+          rel='${{ github.event.inputs.release }}'
+          if [ -z "$rel" ]; then
+            rel=$(git ls-remote --tags --refs "$UPSTREAM" \
+                  | sed 's#.*refs/tags/##' \
+                  | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          echo "Upstream release: $rel"
+          echo "release=$rel" >> "$GITHUB_OUTPUT"
+          echo "branch=mac-build/$rel" >> "$GITHUB_OUTPUT"
+
+      - name: Decide what to do
+        id: decide
+        run: |
+          rel='${{ steps.target.outputs.release }}'
+          have_branch=$(git ls-remote --heads "https://github.com/${{ github.repository }}" "refs/heads/mac-build/$rel" | wc -l)
+          have_release=$(gh release list -R "${{ github.repository }}" --limit 200 --json tagName \
+                         --jq "[.[] | select(.tagName | startswith(\"$rel-mac.\"))] | length")
+          echo "branch exists: $have_branch, Mac builds of $rel: $have_release"
+          build=true
+          if [ "${{ github.event_name }}" = schedule ] && [ "$have_release" -gt 0 ]; then
+            build=false
+          fi
+          if [ "${{ github.event_name }}" = workflow_dispatch ] && [ "$have_release" -gt 0 ] && [ "${{ github.event.inputs.rebuild }}" != true ]; then
+            build=false
+          fi
+          echo "have_branch=$have_branch" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          [ "$build" = true ] || echo "Nothing to do: $rel already has a Mac build." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out this fork
+        if: steps.decide.outputs.build == 'true' && steps.decide.outputs.have_branch == '0'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Carry the patches onto the new release
+        if: steps.decide.outputs.build == 'true' && steps.decide.outputs.have_branch == '0'
+        run: |
+          set -u
+          rel='${{ steps.target.outputs.release }}'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          src=$(git branch -r --format='%(refname:short)' | sed -n 's#^origin/mac-build/##p' \
+                | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [ -z "$src" ]; then echo "No mac-build/* branch to take patches from"; exit 1; fi
+          echo "Taking patches from mac-build/$src"
+          git fetch --no-tags "$UPSTREAM" "+refs/tags/$src:refs/tags/$src" "+refs/tags/$rel:refs/tags/$rel"
+          git checkout -b "mac-build/$rel" "$rel"
+          failed=(); dropped=()
+          for c in $(git rev-list --reverse --no-merges "$src..origin/mac-build/$src"); do
+            subj=$(git log -1 --format=%s "$c")
+            if git cherry-pick -x --empty=drop "$c" >/dev/null 2>&1; then
+              if [ "$(git log -1 --format=%s)" != "$subj" ]; then dropped+=("$subj"); fi
+            else
+              files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+              failed+=("$subj — conflicts in: $files")
+              git cherry-pick --abort
+            fi
+          done
+          {
+            echo "## Patches from mac-build/$src onto $rel"
+            for d in "${dropped[@]}"; do echo "- Already upstream, dropped: $d"; done
+            for f in "${failed[@]}"; do echo "- **Does not apply:** $f"; done
+          } | tee -a "$GITHUB_STEP_SUMMARY" > report.md
+          if [ ${#failed[@]} -gt 0 ]; then
+            gh issue create -R "${{ github.repository }}" \
+              --title "Mac build: ${#failed[@]} patch(es) need rebasing onto $rel" \
+              --body-file report.md || true
+            echo "::error::${#failed[@]} patch(es) do not apply to $rel; see the summary"
+            exit 1
+          fi
+          git push origin "mac-build/$rel"
+
+  build:
+    name: Build macOS DMG
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-26.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REL: ${{ needs.prepare.outputs.release }}
+    steps:
+      - name: Check out the patch branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.branch }}
+          fetch-depth: 1
+
+      - name: Read the release's JDK version
+        id: jdk
+        run: |
+          # The macOS JDK pin moves between releases; take it from the
+          # release's own workflow.
+          v=$(grep -hoE 'TEMURIN_MACOS_VERSION: *[^ ]+' .github/workflows/package.yml | head -1 | sed 's/.*: *//')
+          [ -n "$v" ] || v=$(grep -hoE 'TEMURIN_REAL_VERSION: *[^ ]+' .github/workflows/release.yml | head -1 | sed 's/.*: *//')
+          echo "JDK: $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y genisoimage ghostscript
+
+      - name: Install Java
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ steps.jdk.outputs.version }}
+          java-package: jdk
+
+      - name: Cache Maven packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: ${{ runner.os }}-maven-
+
+      - name: Cache packaging dependencies
+        id: cache-bootstrap
+        uses: actions/cache@v6
+        with:
+          path: |
+            ./dist/dmg
+            ./dist/jdks/macos-x86_64
+            ./dist/jdks/macos-aarch64
+            ./dist/lipo
+            ./dist/rcodesign
+          key: mac-build-bootstrap-${{ hashFiles('bootstrap.sh') }}
+
+      - name: Install packaging dependencies
+        if: steps.cache-bootstrap.outputs.cache-hit != 'true'
+        run: ./bootstrap.sh -j ${{ steps.jdk.outputs.version }} macos-x86_64 macos-aarch64
+
+      - name: Build
+        # VERSION is set so VASSAL reports the plain upstream version.
+        run: make release-macos MAVEN_VERSION="$REL" VERSION="$REL"
+
+      - name: Name this build
+        id: name
+        run: |
+          n=$(gh release list -R "${{ github.repository }}" --limit 200 --json tagName \
+              --jq "[.[] | .tagName | select(startswith(\"$REL-mac.\")) | ltrimstr(\"$REL-mac.\") | tonumber] | max // 0")
+          tag="$REL-mac.$((n + 1))"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          mkdir -p out
+          mv "tmp/VASSAL-$REL-macos-universal.dmg" "out/VASSAL-$tag-macos-universal.dmg"
+          (cd out && sha256sum *.dmg > "VASSAL-$tag-macos-universal.dmg.sha256")
+          echo "Build: $tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the DMG as a run artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: VASSAL-${{ steps.name.outputs.tag }}-macos-universal
+          path: out/
+
+      - name: Publish the release
+        run: |
+          tag='${{ steps.name.outputs.tag }}'
+          # Tag pushed with this workflow's token, which starts no other
+          # workflow (so upstream's release.yml never runs on it).
+          git tag "$tag"
+          git push origin "refs/tags/$tag"
+          {
+            echo "Unofficial macOS build of VASSAL $REL with Mark Benson's (riverwanderer) Mac patches, which are not yet part of official VASSAL."
+            echo "VASSAL itself reports version $REL, so saves, preferences and modules are shared with the official $REL."
+            echo
+            echo "**Installing:** open the DMG and drag VASSAL to Applications. The app is ad-hoc signed, not notarised: the first time, Control-click VASSAL and choose Open (or allow it under System Settings > Privacy & Security)."
+            echo
+            echo "**Patches on top of VASSAL $REL:**"
+            git fetch -q --no-tags --depth=200 origin "${{ needs.prepare.outputs.branch }}"
+            git fetch -q --no-tags --depth=1 "$UPSTREAM" "+refs/tags/$REL:refs/tags/up-$REL"
+            git log --reverse --format='- %s' "up-$REL..HEAD"
+          } > notes.md
+          draft=--draft
+          if [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ github.event.inputs.draft }}" = false ]; then draft=; fi
+          gh release create "$tag" $draft --verify-tag \
+            --title "VASSAL $REL for Mac (build ${tag##*-mac.})" \
+            --notes-file notes.md \
+            out/*

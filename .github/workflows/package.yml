@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [ main, release-3.9 ]
+    branches: [ main, release-3.9, lostpieces-test ]
   pull_request:
     branches: [ main, release-3.9 ]
 
@@ -28,7 +28,7 @@ jobs:
         # Checking out a detached head for PR means we have to set the branch
         # name for it to show up later; shallow checkout means the branch
         # won't exist yet so there's no conflict.
-        run: git checkout -b ${GITHUB_HEAD_REF}
+        run: git checkout -B ${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}
 
       - name: Store version
         id: version
@@ -85,7 +85,7 @@ jobs:
         # Checking out a detached head for PR means we have to set the branch
         # name for it to show up later; shallow checkout means the branch
         # won't exist yet so there's no conflict.
-        run: git checkout -b ${GITHUB_HEAD_REF}
+        run: git checkout -B ${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}
 
       - name: Store version
         id: version
@@ -149,7 +149,7 @@ jobs:
         # Checking out a detached head for PR means we have to set the branch
         # name for it to show up later; shallow checkout means the branch
         # won't exist yet so there's no conflict.
-        run: git checkout -b ${GITHUB_HEAD_REF}
+        run: git checkout -B ${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}
 
       - name: Store version
         id: version
@@ -216,7 +216,7 @@ jobs:
         # Checking out a detached head for PR means we have to set the branch
         # name for it to show up later; shallow checkout means the branch
         # won't exist yet so there's no conflict.
-        run: git checkout -b ${GITHUB_HEAD_REF}
+        run: git checkout -B ${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}
 
       - name: Store version
         id: version
@@ -280,7 +280,7 @@ jobs:
         # Checking out a detached head for PR means we have to set the branch
         # name for it to show up later; shallow checkout means the branch
         # won't exist yet so there's no conflict.
-        run: git checkout -b ${GITHUB_HEAD_REF}
+        run: git checkout -B ${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}
 
       - name: Store version
         id: version
